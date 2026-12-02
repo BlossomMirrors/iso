@@ -99,6 +99,8 @@ just extract-pxe
 
 - **main**: Standard BlossomOS ISO with open-source drivers
 - **nvidia-open**: BlossomOS ISO with NVIDIA Open kernel modules
+- **nvidia-legacy**: BlossomOS ISO with the NVIDIA 580 LTS driver (Maxwell, Pascal, Volta)
+- **custom**: BlossomOS ISO with the patched BlossomOS kernel (Apple T2 keyboard, Touch Bar and Mac WiFi); every other flavor uses Universal Blue's kernel
 
 ### Versions
 

@@ -116,7 +116,8 @@ section).
 
 Netinstall ISOs normally pull the OS image to install from
 `registry.blossomos.org/blossom/image:<tag>` (with an `-nvidia` or
-`-nvidia-legacy` suffix chosen automatically from the detected GPU). You can
+`-nvidia-legacy` suffix chosen automatically from the detected GPU, or
+`-custom` on Macs, for the patched kernel). You can
 override this at boot with a kernel argument. This is handy for PXE labs
 with a small registry mirror running on your own network, custom or
 development image builds, or offline installs of an already pulled image:
@@ -133,7 +134,7 @@ blossomos.oci_transport=registry
 ```
 
 When `blossomos.oci_url=` is present, flavor detection based on the GPU is
-skipped entirely. You are naming the exact image to install, so BlossomOS
+skipped entirely, and so is the Mac detection. You are naming the exact image to install, so BlossomOS
 installs whatever that reference points to, as is.
 
 This only applies to **netinstall** ISOs (`netinstall=1` builds), since

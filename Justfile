@@ -6,6 +6,7 @@ flavors := '(
     [main]=main
     [nvidia-open]=nvidia-open
     [nvidia-legacy]=nvidia-legacy
+    [custom]=custom
 )'
 tags := '(
     [stable]=stable
@@ -124,6 +125,12 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
             nvidia-legacy)
                 name_suffix="{{ flavor }}"
                 image_tag="{{ tag }}-nvidia-legacy"
+                ;;
+            custom)
+                # Patched BlossomOS kernel (Apple T2 keyboard, Touch Bar and
+                # WiFi), so the live installer itself works on those Macs
+                name_suffix="{{ flavor }}"
+                image_tag="{{ tag }}-custom"
                 ;;
         esac
     else

@@ -2,8 +2,12 @@
 
 set -eoux pipefail
 
-# Release secure boot key to allow our custom kernel to boot
+# Secure boot keys. BlossomOS' signs the custom image's kernel and every
+# image's out-of-tree kernel modules; Universal Blue's signs the kernel of
+# every other image. The netinstall target is only picked at install time,
+# so both are always enrolled.
 sbkey='https://dev.blossomos.org/blossom/os/core/image/-/raw/release/secureboot.der'
+sbkey_ublue='https://github.com/ublue-os/akmods/raw/refs/heads/main/certs/public_key.der'
 
 # The rootfs's own /usr/share/ublue-os/image-info.json can't tell us which
 # tag (stable/latest/beta/main, with or without an nvidia suffix) was
@@ -431,7 +435,12 @@ if [[ -n "$override_url" ]]; then
     final_image_ref="$override_url"
 else
     suffix=""
-    for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
+    # Macs get the custom image, whose patched kernel drives the Apple T2
+    # keyboard, Touch Bar and the Macs' WiFi; the stock kernel doesn't.
+    if [[ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" == "Apple Inc." ]]; then
+        suffix="-custom"
+    fi
+    [[ -n "$suffix" ]] || for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
         id="${id,,}"
         if [[ -n "${blossomos_legacy_nvidia[$id]:-}" ]]; then
             suffix="-nvidia-legacy"
@@ -597,7 +606,8 @@ grub2-mkconfig -o "$grub_cfg" || true
 %end
 EOF
 
-curl --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey_ublue.der "$sbkey_ublue"
 
 tee /usr/share/anaconda/post-scripts/secureboot-enroll-key.ks <<'EOF'
 %post --erroronfail --nochroot
@@ -605,6 +615,7 @@ set -oue pipefail
 
 readonly ENROLLMENT_PASSWORD="blossomos"
 readonly SECUREBOOT_KEY="/etc/sb_pubkey.der"
+readonly SECUREBOOT_KEY_UBLUE="/etc/sb_pubkey_ublue.der"
 
 if [[ ! -d "/sys/firmware/efi" ]]; then
     echo "EFI mode not detected. Skipping key enrollment."
@@ -623,6 +634,8 @@ if [[ ":Jupiter:Galileo:" =~ ":$SYS_ID:" ]]; then
 fi
 
 mokutil --timeout -1 || :
-echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "$SECUREBOOT_KEY" || :
+KEYS=("$SECUREBOOT_KEY")
+[[ -f "$SECUREBOOT_KEY_UBLUE" ]] && KEYS+=("$SECUREBOOT_KEY_UBLUE")
+echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "${KEYS[@]}" || :
 %end
 EOF
