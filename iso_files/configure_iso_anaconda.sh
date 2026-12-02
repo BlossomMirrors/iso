@@ -2,7 +2,12 @@
 
 set -eoux pipefail
 
+# Secure boot keys. BlossomOS' signs the custom image's kernel and every
+# image's out-of-tree kernel modules; Universal Blue's signs the kernel of
+# every other image. The netinstall target is only picked at install time,
+# so both are always enrolled.
 sbkey='https://dev.blossomos.org/blossom/os/core/image/-/raw/release/secureboot.der'
+sbkey_ublue='https://github.com/ublue-os/akmods/raw/refs/heads/main/certs/public_key.der'
 
 IMAGE_TAG="main"
 if [[ -f /app/.blossomos-image-tag ]]; then
@@ -138,6 +143,15 @@ if [[ "$LIVE_SESSION" == "0" ]]; then
 [org.gnome.desktop.interface]
 cursor-theme='Bibata-Modern-Classic'
 cursor-size=20
+
+# gnome-kiosk draws this behind Firefox until the installer UI appears
+[org.gnome.desktop.background]
+picture-uri=''
+picture-uri-dark=''
+picture-options='none'
+color-shading-type='solid'
+primary-color='#000000'
+secondary-color='#000000'
 EOF
 
     for unit in pipewire.service pipewire.socket pipewire-pulse.socket pipewire-pulse.service; do
@@ -148,6 +162,32 @@ ConditionUser=
 EOF
     done
     systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service
+
+    # Don't show anaconda's tmux console on tty1 while the GUI starts; boot
+    # with blossomos.tmux to get it back for debugging. Anaconda itself still
+    # runs inside the detached tmux session (anaconda.service).
+    mkdir -p /usr/lib/systemd/system/anaconda-tmux@.service.d
+    tee /usr/lib/systemd/system/anaconda-tmux@.service.d/10-blossomos-hide.conf <<'EOF'
+[Unit]
+ConditionKernelCommandLine=blossomos.tmux
+EOF
+
+    # Plymouth quits before gnome-kiosk is up; keep tty1 black meanwhile
+    tee /usr/lib/systemd/system/blossomos-blank-console.service <<'EOF'
+[Unit]
+Description=Blank the console until the installer appears
+After=plymouth-quit.service plymouth-quit-wait.service
+ConditionKernelCommandLine=!blossomos.tmux
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/printf '\033[2J\033[H\033[?25l'
+StandardOutput=tty
+TTYPath=/dev/tty1
+EOF
+    mkdir -p /usr/lib/systemd/system/anaconda.target.wants
+    ln -sf ../blossomos-blank-console.service \
+        /usr/lib/systemd/system/anaconda.target.wants/blossomos-blank-console.service
 
     mkdir -p /usr/share/wireplumber/wireplumber.conf.d
     tee /usr/share/wireplumber/wireplumber.conf.d/blossomos-default-volume.conf <<'EOF'
@@ -175,6 +215,11 @@ for theme in default live extlink; do
         # Firefox policies (disable translation offer and right-click menu)
         echo 'user_pref("browser.translations.enable", false);' >> "$theme_js"
         echo 'user_pref("dom.event.contextmenu.enabled", false);' >> "$theme_js"
+    fi
+    theme_css="/usr/share/anaconda/firefox-theme/${theme}/chrome/userChrome.css"
+    if [[ -f "$theme_css" ]]; then
+        # Black instead of gray while the installer page is still loading
+        echo '#browser, #tabbrowser-tabpanels, .browserStack { background-color: #000 !important; }' >> "$theme_css"
     fi
 done
 
@@ -381,7 +426,12 @@ if [[ -n "$override_url" ]]; then
     final_image_ref="$override_url"
 else
     suffix=""
-    for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
+    # Macs get the custom image, whose patched kernel drives the Apple T2
+    # keyboard, Touch Bar and the Macs' WiFi; the stock kernel doesn't.
+    if [[ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" == "Apple Inc." ]]; then
+        suffix="-custom"
+    fi
+    [[ -n "$suffix" ]] || for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
         id="${id,,}"
         if [[ -n "${blossomos_legacy_nvidia[$id]:-}" ]]; then
             suffix="-nvidia-legacy"
@@ -589,7 +639,8 @@ grub2-mkconfig -o "$grub_cfg" || true
 %end
 EOF
 
-curl --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey_ublue.der "$sbkey_ublue"
 
 tee /usr/share/anaconda/post-scripts/secureboot-enroll-key.ks <<'EOF'
 %post --erroronfail --nochroot
@@ -597,6 +648,7 @@ set -oue pipefail
 
 readonly ENROLLMENT_PASSWORD="blossomos"
 readonly SECUREBOOT_KEY="/etc/sb_pubkey.der"
+readonly SECUREBOOT_KEY_UBLUE="/etc/sb_pubkey_ublue.der"
 
 if [[ ! -d "/sys/firmware/efi" ]]; then
     echo "EFI mode not detected. Skipping key enrollment."
@@ -615,6 +667,8 @@ if [[ ":Jupiter:Galileo:" =~ ":$SYS_ID:" ]]; then
 fi
 
 mokutil --timeout -1 || :
-echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "$SECUREBOOT_KEY" || :
+KEYS=("$SECUREBOOT_KEY")
+[[ -f "$SECUREBOOT_KEY_UBLUE" ]] && KEYS+=("$SECUREBOOT_KEY_UBLUE")
+echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "${KEYS[@]}" || :
 %end
 EOF
