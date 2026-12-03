@@ -2,10 +2,11 @@
 
 set -eoux pipefail
 
-# Secure boot keys. BlossomOS' signs the custom image's kernel and every
-# image's out-of-tree kernel modules; Universal Blue's signs the kernel of
-# every other image. The netinstall target is only picked at install time,
-# so both are always enrolled.
+# Secure boot keys. BlossomOS' signs the custom image's kernel and the
+# nvidia-legacy driver; Universal Blue's signs every other image's kernel and
+# kmods. The netinstall target is only picked at install time, so the enroll
+# script reads the installed image's flavor and only adds BlossomOS' key where
+# it's needed: Easy Anti-Cheat games refuse to start with a MOK they don't know.
 sbkey='https://dev.blossomos.org/blossom/os/core/image/-/raw/release/secureboot.der'
 sbkey_ublue='https://github.com/ublue-os/akmods/raw/refs/heads/main/certs/public_key.der'
 
@@ -666,9 +667,16 @@ if [[ ":Jupiter:Galileo:" =~ ":$SYS_ID:" ]]; then
     exit 0
 fi
 
-mokutil --timeout -1 || :
-KEYS=("$SECUREBOOT_KEY")
+# custom's kernel and nvidia-legacy's driver need BlossomOS' key; enroll it
+# too if the flavor can't be read, since leaving it out there won't boot
+FLAVOR="$(sed -n 's/.*"image-flavor": *"\([^"]*\)".*/\1/p' /mnt/sysimage/ostree/deploy/*/deploy/*/usr/share/ublue-os/image-info.json 2>/dev/null | head -n1 || :)"
+KEYS=()
 [[ -f "$SECUREBOOT_KEY_UBLUE" ]] && KEYS+=("$SECUREBOOT_KEY_UBLUE")
+if [[ "$FLAVOR" != "main" && "$FLAVOR" != "nvidia-open" ]] || (( ${#KEYS[@]} == 0 )); then
+    KEYS+=("$SECUREBOOT_KEY")
+fi
+
+mokutil --timeout -1 || :
 echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "${KEYS[@]}" || :
 %end
 EOF
