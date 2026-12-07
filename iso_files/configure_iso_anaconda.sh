@@ -2,15 +2,14 @@
 
 set -eoux pipefail
 
-# Release secure boot key to allow our custom kernel to boot
+# Secure boot keys. BlossomOS' signs the custom image's kernel and the
+# nvidia-legacy driver; Universal Blue's signs every other image's kernel and
+# kmods. The netinstall target is only picked at install time, so the enroll
+# script reads the installed image's flavor and only adds BlossomOS' key where
+# it's needed: Easy Anti-Cheat games refuse to start with a MOK they don't know.
 sbkey='https://dev.blossomos.org/blossom/os/core/image/-/raw/release/secureboot.der'
+sbkey_ublue='https://github.com/ublue-os/akmods/raw/refs/heads/main/certs/public_key.der'
 
-# The rootfs's own /usr/share/ublue-os/image-info.json can't tell us which
-# tag (stable/latest/beta/main, with or without an nvidia suffix) was
-# actually requested. The Justfile already knows, so it's passed straight
-# through instead of re-derived here. A previous version of this script
-# reconstructed it by guessing from image-info.json and always fell back to
-# "main", so e.g. requesting tag=latest still silently installed :main.
 IMAGE_TAG="main"
 if [[ -f /app/.blossomos-image-tag ]]; then
     IMAGE_TAG="$(cat /app/.blossomos-image-tag)"
@@ -31,6 +30,14 @@ NETINSTALL=1
 if [[ -f /app/.blossomos-netinstall ]]; then
     NETINSTALL="$(cat /app/.blossomos-netinstall)"
 fi
+
+# Image signature verification (see iso_files/blossomos-verify-image), staged
+# by the Justfile. The key and verifier come with the ISO rather than the
+# image being installed, so a tampered image can't vouch for itself.
+install -Dm0755 /app/.blossomos-integrity/blossomos-verify-image /usr/libexec/anaconda/blossomos-verify-image
+install -Dm0644 /app/.blossomos-integrity/cosign.pub /usr/share/blossomos-installer/cosign.pub
+mkdir -p /usr/share/blossomos-installer/sigs
+cp -a /app/.blossomos-integrity/sigs/. /usr/share/blossomos-installer/sigs/
 
 systemctl disable rpm-ostree-countme.service || true
 systemctl disable tailscaled || true
@@ -60,12 +67,13 @@ SPECS=(
     "firefox"
     "xkeyboard-config"
     "python3-xkbregistry"
+    # blossomos-verify-image
+    "openssl"
+    "skopeo"
 )
 if [[ "$LIVE_SESSION" == "1" ]]; then
     SPECS+=("anaconda-live")
 else
-    # pciutils is for lspci, used by the netinstall GPU-detection %pre script
-    # further down (harmless to have even for netinstall=0, where it's unused).
     SPECS+=("gnome-kiosk" "python3-pam" "pciutils")
 fi
 
@@ -99,21 +107,16 @@ if [[ "${PRETTY_NAME:-}" =~ (Alpha|Beta|RC) ]]; then
 fi
 printf '[Main]\nIsFinal=%s\n' "$is_final" > /.buildstamp
 
-# dnf-plugins-core is the dnf4 copr plugin; this system's dnf is dnf5, whose
-# copr command comes from dnf5-plugins instead. Never caught before now
-# because the full blossomos/kinoite image already ships it; the netinstall
-# minimal fedora-bootc base doesn't.
 dnf install -y dnf5-plugins
 dnf copr enable -y peterwu/rendezvous
 dnf install -y "${SPECS[@]}"
 
 if [[ "$NETINSTALL" == "1" ]]; then
-    # Fonts for netinstall so the installer looks right
     rpm --import https://repo.blossomos.org/BLOSSOMOS-GPG-KEY.pub
     tee /etc/yum.repos.d/blossom.repo <<'EOF'
 [blossomos-main]
 name=BlossomOS Main
-baseurl=https://repo.blossomos.org/rpm/
+baseurl=https://repo.blossomos.org/rpm/$releasever/
 enabled=0
 gpgcheck=1
 gpgkey=https://repo.blossomos.org/BLOSSOMOS-GPG-KEY.pub
@@ -152,7 +155,6 @@ primary-color='#000000'
 secondary-color='#000000'
 EOF
 
-    # Fix pipewire not working for root
     for unit in pipewire.service pipewire.socket pipewire-pulse.socket pipewire-pulse.service; do
         mkdir -p "/usr/lib/systemd/user/${unit}.d"
         tee "/usr/lib/systemd/user/${unit}.d/10-allow-root.conf" <<'EOF'
@@ -188,7 +190,6 @@ EOF
     ln -sf ../blossomos-blank-console.service \
         /usr/lib/systemd/system/anaconda.target.wants/blossomos-blank-console.service
 
-    # Set default volume using Wireplumber
     mkdir -p /usr/share/wireplumber/wireplumber.conf.d
     tee /usr/share/wireplumber/wireplumber.conf.d/blossomos-default-volume.conf <<'EOF'
 wireplumber.settings = {
@@ -204,7 +205,6 @@ sed -i 's|DISPLAY=\$DISPLAY|DISPLAY="${DISPLAY:-}"|g' /usr/libexec/anaconda/webu
 sed -i '2a exec 2>>/tmp/webui-desktop-debug.log\nset -x' /usr/libexec/anaconda/webui-desktop
 
 if [[ "$LIVE_SESSION" == "0" ]]; then
-    # Fix Firefox controls being visible for Anaconda
     sed -i 's|--new-instance --profile|--new-instance --kiosk --profile|' /usr/libexec/anaconda/webui-desktop
 fi
 
@@ -298,7 +298,6 @@ sed -i '/hidden_spokes =/a \    UserSpoke' /etc/anaconda/profile.d/blossomos.con
 sed -i '/hidden_webui_pages =/a \    anaconda-screen-accounts' /etc/anaconda/profile.d/blossomos.conf
 
 if [[ "$NETINSTALL" == "0" ]]; then
-    # Do not ask for networking in offline install
     sed -i '/hidden_spokes =/a \    NetworkSpoke' /etc/anaconda/profile.d/blossomos.conf
     sed -i '/hidden_webui_pages =/a \    anaconda-screen-network' /etc/anaconda/profile.d/blossomos.conf
 else
@@ -366,12 +365,9 @@ fi
 
 OSTREE_TRANSPORT="containers-storage"
 if [[ "$NETINSTALL" == "1" ]]; then
-    # Change transport type on netinstall
     OSTREE_TRANSPORT="registry"
 fi
 
-# Automatic GPU detection
-# This code is hell, do not (!) break it
 OSTREE_DIRECTIVE="ostreecontainer --url=$IMAGE_REF --transport=$OSTREE_TRANSPORT --no-signature-verification"
 if [[ "$NETINSTALL" == "1" ]]; then
     OSTREE_DIRECTIVE="ostreecontainer --url=__BLOSSOMOS_IMAGE_REF__ --transport=__BLOSSOMOS_TRANSPORT__ --no-signature-verification"
@@ -431,7 +427,12 @@ if [[ -n "$override_url" ]]; then
     final_image_ref="$override_url"
 else
     suffix=""
-    for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
+    # Macs get the custom image, whose patched kernel drives the Apple T2
+    # keyboard, Touch Bar and the Macs' WiFi; the stock kernel doesn't.
+    if [[ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" == "Apple Inc." ]]; then
+        suffix="-custom"
+    fi
+    [[ -n "$suffix" ]] || for id in $(lspci -d 10de: -n 2>/dev/null | awk '{print $3}' | cut -d: -f2); do
         id="${id,,}"
         if [[ -n "${blossomos_legacy_nvidia[$id]:-}" ]]; then
             suffix="-nvidia-legacy"
@@ -448,6 +449,7 @@ sed -i \
     -e "s|__BLOSSOMOS_IMAGE_REF__|${final_image_ref}|" \
     -e "s|__BLOSSOMOS_TRANSPORT__|${final_transport}|" \
     /usr/share/anaconda/interactive-defaults.ks \
+    /usr/share/anaconda/post-scripts/verify-image.ks \
     /usr/share/anaconda/post-scripts/install-configure-upgrade.ks
 PREEOF
     chmod +x /usr/libexec/anaconda/blossomos-resolve-flavor
@@ -480,7 +482,8 @@ mount --bind /mnt/sysimage/.ostree-staging /var/tmp
 %end
 
 $OSTREE_DIRECTIVE
-bootloader --append="quiet splash"
+bootloader --append="quiet splash blossomos.integrity=1"
+%include /usr/share/anaconda/post-scripts/verify-image.ks
 %include /usr/share/anaconda/post-scripts/install-configure-upgrade.ks
 %include /usr/share/anaconda/post-scripts/disable-fedora-flatpak.ks
 %include /usr/share/anaconda/post-scripts/install-flatpaks.ks
@@ -488,18 +491,58 @@ bootloader --append="quiet splash"
 %include /usr/share/anaconda/post-scripts/secureboot-enroll-key.ks
 EOF
 
-if [[ "$NETINSTALL" == "1" ]]; then
-    tee /usr/share/anaconda/post-scripts/install-configure-upgrade.ks <<'EOF'
-%post --erroronfail
-bootc switch --mutate-in-place --transport __BLOSSOMOS_TRANSPORT__ __BLOSSOMOS_IMAGE_REF__
+# ostreecontainer can't check cosign signatures (--no-signature-verification
+# above), so check the digest that actually got installed instead, and fail
+# the install if BlossomOS didn't sign it. blossomos.insecure_image=1 skips
+# this, for PXE setups serving an image without its signatures (see PXE.md).
+tee /usr/share/anaconda/post-scripts/verify-image.ks <<'EOF'
+%post --nochroot --erroronfail
+set -euo pipefail
+if grep -qw 'blossomos.insecure_image=1' /proc/cmdline; then
+    echo "blossomos.insecure_image=1 set, not verifying the installed image's signature"
+    exit 0
+fi
+repo=/mnt/sysimage/ostree/repo
+commit="$(ostree rev-parse --repo="$repo" ostree/0/1/0)"
+digest="$(ostree show --repo="$repo" --print-metadata-key=ostree.manifest-digest "$commit" | tr -d "'")"
+/usr/libexec/anaconda/blossomos-verify-image \
+    --key /usr/share/blossomos-installer/cosign.pub \
+    --sigdir /usr/share/blossomos-installer/sigs \
+    --image "__BLOSSOMOS_IMAGE_REF__" \
+    --digest "$digest"
 %end
 EOF
-else
-    tee /usr/share/anaconda/post-scripts/install-configure-upgrade.ks <<EOF
+
+# Track the image with signature enforcement from the start, as long as the
+# installed image ships the matching containers-policy.json (images from
+# before it did would otherwise be unable to update).
+tee /usr/share/anaconda/post-scripts/install-configure-upgrade.ks <<'EOF'
 %post --erroronfail
-bootc switch --mutate-in-place --transport registry $IMAGE_REF
+sigpolicy=""
+image_repo="$(echo "__BLOSSOMOS_IMAGE_REF__" | sed -E 's/[:@][^/]*$//')"
+if [[ "__BLOSSOMOS_TRANSPORT__" == registry ]] \
+    && ! grep -qw 'blossomos.insecure_image=1' /proc/cmdline \
+    && grep -qF "\"${image_repo}\"" /etc/containers/policy.json 2>/dev/null; then
+    sigpolicy="--enforce-container-sigpolicy"
+fi
+bootc switch --mutate-in-place $sigpolicy --transport __BLOSSOMOS_TRANSPORT__ __BLOSSOMOS_IMAGE_REF__
+
+# Integrity mode is on by default (bootloader line above), but only where it
+# can hold: a signature-enforced origin, and an image that has the boot gate.
+# Anywhere else it'd refuse to boot the first update that brings the gate.
+if [[ -z "$sigpolicy" || ! -d /usr/lib/dracut/modules.d/98blossomos-integrity ]]; then
+    echo "Not enabling BlossomOS integrity mode for this install"
+    sed -i -E '/^options /s/ ?blossomos\.integrity=1//' /boot/loader/entries/*.conf 2>/dev/null || true
+fi
 %end
 EOF
+
+if [[ "$NETINSTALL" != "1" ]]; then
+    sed -i \
+        -e "s|__BLOSSOMOS_IMAGE_REF__|$IMAGE_REF|" \
+        -e "s|__BLOSSOMOS_TRANSPORT__|registry|" \
+        /usr/share/anaconda/post-scripts/verify-image.ks \
+        /usr/share/anaconda/post-scripts/install-configure-upgrade.ks
 fi
 
 tee /usr/share/anaconda/post-scripts/disable-fedora-flatpak.ks <<'EOF'
@@ -597,7 +640,8 @@ grub2-mkconfig -o "$grub_cfg" || true
 %end
 EOF
 
-curl --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey.der "$sbkey"
+curl -f --retry 15 -Lo /etc/sb_pubkey_ublue.der "$sbkey_ublue"
 
 tee /usr/share/anaconda/post-scripts/secureboot-enroll-key.ks <<'EOF'
 %post --erroronfail --nochroot
@@ -605,6 +649,7 @@ set -oue pipefail
 
 readonly ENROLLMENT_PASSWORD="blossomos"
 readonly SECUREBOOT_KEY="/etc/sb_pubkey.der"
+readonly SECUREBOOT_KEY_UBLUE="/etc/sb_pubkey_ublue.der"
 
 if [[ ! -d "/sys/firmware/efi" ]]; then
     echo "EFI mode not detected. Skipping key enrollment."
@@ -622,7 +667,16 @@ if [[ ":Jupiter:Galileo:" =~ ":$SYS_ID:" ]]; then
     exit 0
 fi
 
+# custom's kernel and nvidia-legacy's driver need BlossomOS' key; enroll it
+# too if the flavor can't be read, since leaving it out there won't boot
+FLAVOR="$(sed -n 's/.*"image-flavor": *"\([^"]*\)".*/\1/p' /mnt/sysimage/ostree/deploy/*/deploy/*/usr/share/ublue-os/image-info.json 2>/dev/null | head -n1 || :)"
+KEYS=()
+[[ -f "$SECUREBOOT_KEY_UBLUE" ]] && KEYS+=("$SECUREBOOT_KEY_UBLUE")
+if [[ "$FLAVOR" != "main" && "$FLAVOR" != "nvidia-open" ]] || (( ${#KEYS[@]} == 0 )); then
+    KEYS+=("$SECUREBOOT_KEY")
+fi
+
 mokutil --timeout -1 || :
-echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "$SECUREBOOT_KEY" || :
+echo -e "$ENROLLMENT_PASSWORD\n$ENROLLMENT_PASSWORD" | mokutil --import "${KEYS[@]}" || :
 %end
 EOF

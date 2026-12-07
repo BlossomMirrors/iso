@@ -38,6 +38,15 @@ build-upload-nvidia-legacy:
     - just build-iso blossomos main nvidia-legacy 0 0
     - just upload-r2 nvidia-legacy
 
+build-upload-custom:
+  stage: build-upload
+  image: ghcr.io/ublue-os/devcontainer:latest
+  tags:
+    - bigboi-docker-priv
+  script:
+    - just build-iso blossomos main custom 0 0
+    - just upload-r2 custom
+
 build-upload-netinstall:
   stage: build-upload
   image: ghcr.io/ublue-os/devcontainer:latest

@@ -116,7 +116,8 @@ section).
 
 Netinstall ISOs normally pull the OS image to install from
 `registry.blossomos.org/blossom/image:<tag>` (with an `-nvidia` or
-`-nvidia-legacy` suffix chosen automatically from the detected GPU). You can
+`-nvidia-legacy` suffix chosen automatically from the detected GPU, or
+`-custom` on Macs, for the patched kernel). You can
 override this at boot with a kernel argument. This is handy for PXE labs
 with a small registry mirror running on your own network, custom or
 development image builds, or offline installs of an already pulled image:
@@ -133,7 +134,7 @@ blossomos.oci_transport=registry
 ```
 
 When `blossomos.oci_url=` is present, flavor detection based on the GPU is
-skipped entirely. You are naming the exact image to install, so BlossomOS
+skipped entirely, and so is the Mac detection. You are naming the exact image to install, so BlossomOS
 installs whatever that reference points to, as is.
 
 This only applies to **netinstall** ISOs (`netinstall=1` builds), since
@@ -154,6 +155,26 @@ The override is applied by a oneshot systemd service
 reading `/proc/cmdline` and rewriting the install kickstart's
 `ostreecontainer` directive accordingly. See the comments around
 `OSTREE_DIRECTIVE` in `iso_files/configure_iso_anaconda.sh`.
+
+### Signatures
+
+The installer verifies the cosign signature of the image it installed and
+aborts the install if BlossomOS didn't sign that exact digest. A mirror works
+as long as it serves the signatures next to the image, i.e. it copied the
+`sha256-<digest>.sig` tag (or the `sha256-<digest>` referrers tag) along with
+the image, for example with `skopeo sync --all` or `cosign copy`.
+
+For a custom or development build that BlossomOS didn't sign, or any
+non-`registry` transport, also pass:
+
+```
+blossomos.insecure_image=1
+```
+
+That skips the check and leaves the installed system tracking the image
+without signature enforcement, and with integrity mode off (it would refuse
+to boot an unverified image). `blossomos-integrity check` on the installed
+system will report it as not trusted.
 
 ## Secure Boot
 

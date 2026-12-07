@@ -151,7 +151,7 @@ if [[ "$NETINSTALL" == "1" ]]; then
     tee /etc/yum.repos.d/blossom.repo <<'EOF'
 [blossomos-main]
 name=BlossomOS Main
-baseurl=https://repo.blossomos.org/rpm/
+baseurl=https://repo.blossomos.org/rpm/$releasever/
 enabled=0
 gpgcheck=1
 gpgkey=https://repo.blossomos.org/BLOSSOMOS-GPG-KEY.pub

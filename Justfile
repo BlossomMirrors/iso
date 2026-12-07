@@ -6,6 +6,7 @@ flavors := '(
     [main]=main
     [nvidia-open]=nvidia-open
     [nvidia-legacy]=nvidia-legacy
+    [custom]=custom
 )'
 tags := '(
     [stable]=stable
@@ -125,6 +126,12 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
                 name_suffix="{{ flavor }}"
                 image_tag="{{ tag }}-nvidia-legacy"
                 ;;
+            custom)
+                # Patched BlossomOS kernel (Apple T2 keyboard, Touch Bar and
+                # WiFi), so the live installer itself works on those Macs
+                name_suffix="{{ flavor }}"
+                image_tag="{{ tag }}-custom"
+                ;;
         esac
     else
         name_suffix="netinstall"
@@ -146,7 +153,7 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
     # flavor-specific BlossomOS image as its rootfs either.
     rootfs_image="${image_repo}:${image_tag}"
     if [[ "{{ netinstall }}" == "1" ]]; then
-        rootfs_image="quay.io/fedora/fedora-bootc:44"
+        rootfs_image="quay.io/fedora/fedora-bootc:45"
     fi
 
     ${SUDOIF} rm -rf output
@@ -163,31 +170,6 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
         git clone --depth=1 https://dev.blossomos.org/blossom/os/titanoboa.git "${titanoboa_dir}"
     fi
 
-    sed -i 's/label=type:unconfined_t/label=disable/g' "${titanoboa_dir}/Justfile"
-    sed -i '/setfiles -F -r/s/$/ || true/' "${titanoboa_dir}/Justfile"
-    sed -i '/mv \.\/output\.iso .* &>\/dev\/null/s/$/ || true/' "${titanoboa_dir}/Justfile"
-    sed -i 's/ Live ISO//g' "${titanoboa_dir}/src/grub.cfg.tmpl"
-    sed -i 's/systemd-detect-virt -c || true/echo none/g' "${titanoboa_dir}/Justfile"
-
-    # The builder container gets a tmpfs /dev with the host device nodes bind mounted
-    # in one by one, so a loop device the kernel allocates mid build never appears
-    # inside it and both `mount` calls in the iso recipe fail. Replace them with
-    # xorriso extraction and mtools, neither of which needs a loop device.
-    sed -i \
-        -e 's|mount \$ISOROOT/\.\./efiboot\.img \$EFI_BOOT_MOUNT|xorriso -osirrox on -indev $ISOROOT/../efiboot.img -extract /boot/grub $EFI_BOOT_MOUNT/grub|' \
-        -e 's|cp -r \$EFI_BOOT_MOUNT/boot/grub \$ISOROOT/boot/|cp -r $EFI_BOOT_MOUNT/grub $ISOROOT/boot/|' \
-        -e '/umount \$EFI_BOOT_MOUNT/d' \
-        -e 's|mount \$WORKDIR/efiboot\.img \$EFI_BOOT_PART|mmd -i $WORKDIR/efiboot.img ::/EFI ::/EFI/BOOT|' \
-        -e 's|cp -dRvf \$ISOROOT/EFI/BOOT/\. \$EFI_BOOT_PART/EFI/BOOT|mcopy -s -i $WORKDIR/efiboot.img $ISOROOT/EFI/BOOT/* ::/EFI/BOOT/|' \
-        -e '/EFI_BOOT_PART=\$(mktemp -d)/d' \
-        -e '/mkdir -p \$EFI_BOOT_PART\/EFI\/BOOT/d' \
-        -e '/umount \$EFI_BOOT_PART/d' \
-        -e 's/xorriso shim dosfstools mtools/xorriso shim dosfstools/' \
-        -e 's/xorriso shim dosfstools/xorriso shim dosfstools mtools/' \
-        -e '/^        mtools$/d' \
-        -e 's/^        dosfstools$/        dosfstools\n        mtools/' \
-        "${titanoboa_dir}/Justfile"
-
     # Titanoboa's Justfile chains multiple comparisons with && (e.g.
     # `if a == "1" && b == "0" { ... }`), a grammar construct just's parser only
     # gained in 1.57; older just rejects it outright and no `set` directive works
@@ -200,13 +182,6 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
         curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh | bash -s -- --to "${just_bin_dir}"
         titanoboa_just="${just_bin_dir}/just"
     fi
-
-    # Whichever just runs the nested build above is now >=1.57 (either already
-    # was, or we just fetched one), so which(), logical operators and list
-    # literals need `set lists` there too; Titanoboa's Justfile only sets
-    # `set unstable`, which stopped covering those in 1.57.
-    grep -q '^set lists' "${titanoboa_dir}/Justfile" \
-        || sed -i '/^set unstable/a set lists := true' "${titanoboa_dir}/Justfile"
 
     repo_dir="$(pwd)"
 
@@ -224,6 +199,33 @@ build-iso image="blossomos" tag="main" flavor="main" live="0" netinstall="1":
         fi
         echo "Staging anaconda-webui RPM: ${webui_rpm}"
         cp "${webui_rpm}" "${titanoboa_dir}/"
+    fi
+
+    # Image signature verification for the installer, staged through the same
+    # /app bind mount as the markers below: the verifier, BlossomOS' cosign
+    # key and, for offline ISOs, a verified copy of the embedded image's
+    # signatures, so the install can check what it installed without network.
+    # If the tag moves between here and Titanoboa pulling it, the saved copy
+    # won't match and the installer needs network to verify instead.
+    for cmd in skopeo jq openssl python3; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            ${SUDOIF} dnf install -y "${cmd}"
+        fi
+    done
+    integrity_dir="${titanoboa_dir}/.blossomos-integrity"
+    rm -rf "${integrity_dir}"
+    mkdir -p "${integrity_dir}/sigs"
+    cp "${repo_dir}/iso_files/blossomos-verify-image" "${integrity_dir}/"
+    curl --retry 15 -fsSLo "${integrity_dir}/cosign.pub" \
+        "https://dev.blossomos.org/blossom/os/core/image/-/raw/release/cosign.pub"
+    if [[ "{{ netinstall }}" == "0" ]]; then
+        embedded_image="registry.blossomos.org/blossom/image:${image_tag}"
+        embedded_digest="$(skopeo inspect --no-tags --retry-times 3 "docker://${embedded_image}" | jq -r .Digest)"
+        python3 "${repo_dir}/iso_files/blossomos-verify-image" \
+            --key "${integrity_dir}/cosign.pub" \
+            --image "${embedded_image}" \
+            --digest "${embedded_digest}" \
+            --save-to "${integrity_dir}/sigs"
     fi
 
     # Marker for the post-rootfs hook: env vars set here don't propagate into
@@ -463,6 +465,48 @@ upload-r2 flavor="main":
 
     iso_name=$(jq -r '.name' "${isodata_file}")
 
+    if [[ -z "${COSIGN_PRIVATE_KEY:-}" ]]; then
+        echo "ERROR: COSIGN_PRIVATE_KEY is not set, refusing to publish unsigned ISO metadata"
+        exit 1
+    fi
+    if [[ ! $(command -v cosign) ]]; then
+        COSIGN_CONTAINER_ID=$(${SUDOIF} ${PODMAN} create cgr.dev/chainguard/cosign:latest bash)
+        ${SUDOIF} ${PODMAN} cp "${COSIGN_CONTAINER_ID}":/usr/bin/cosign /usr/local/bin/cosign
+        ${SUDOIF} ${PODMAN} rm -f "${COSIGN_CONTAINER_ID}"
+        if ! cosign verify --certificate-oidc-issuer=https://token.actions.githubusercontent.com --certificate-identity=https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main cgr.dev/chainguard/cosign >/dev/null; then
+            echo "ERROR: Failed to verify cosign image signatures."
+            exit 1
+        fi
+    fi
+    for cmd in openssl curl; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            ${SUDOIF} dnf install -y "${cmd}"
+        fi
+    done
+    signing_dir=$(mktemp -d)
+    trap 'rm -rf "${signing_dir}"' EXIT
+    # GitLab file variables hold a path, plain ones the key itself
+    if [[ -f "${COSIGN_PRIVATE_KEY}" ]]; then
+        cp "${COSIGN_PRIVATE_KEY}" "${signing_dir}/cosign.key"
+    else
+        printf '%s\n' "${COSIGN_PRIVATE_KEY}" > "${signing_dir}/cosign.key"
+    fi
+    set +x
+    COSIGN_PASSWORD="${COSIGN_PASSWORD:-}" cosign sign-blob --yes \
+        --new-bundle-format=false --use-signing-config=false --tlog-upload=false \
+        --key "${signing_dir}/cosign.key" \
+        --output-signature "${isodata_file}.sig" \
+        "${isodata_file}"
+    set -x
+    curl --retry 15 -fsSLo "${signing_dir}/cosign.pub" \
+        "https://dev.blossomos.org/blossom/os/core/image/-/raw/release/cosign.pub"
+    base64 -d "${isodata_file}.sig" > "${signing_dir}/isodata.sig"
+    if ! openssl dgst -sha256 -verify "${signing_dir}/cosign.pub" \
+        -signature "${signing_dir}/isodata.sig" "${isodata_file}"; then
+        echo "ERROR: the isodata signature doesn't verify against the image's cosign.pub"
+        exit 1
+    fi
+
     export RCLONE_CONFIG_R2_TYPE=s3
     export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
     export RCLONE_CONFIG_R2_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
@@ -472,9 +516,10 @@ upload-r2 flavor="main":
     export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
 
     rclone copyto "output/${iso_name}" "r2:${R2_BUCKET}/iso/${iso_name}"
+    rclone copyto "${isodata_file}.sig" "r2:${R2_BUCKET}/iso/$(basename "${isodata_file}").sig"
     rclone copyto "${isodata_file}" "r2:${R2_BUCKET}/iso/$(basename "${isodata_file}")"
 
-    echo "Uploaded ${iso_name} and $(basename "${isodata_file}") to R2"
+    echo "Uploaded ${iso_name}, $(basename "${isodata_file}") and its signature to R2"
 
 # Generate Flatpak List from the BlossomOS image's packages.flatpak (Flathub-only; custom-remote packages excluded)
 [group('ISO')]
