@@ -485,13 +485,18 @@ upload-r2 flavor="main":
     done
     signing_dir=$(mktemp -d)
     trap 'rm -rf "${signing_dir}"' EXIT
-    # GitLab file variables hold a path, plain ones the key itself
+    set +x
+    # GitLab file variables hold a path, plain ones the PEM itself or, since
+    # GitLab only masks single-line values, the PEM base64-encoded (base64 -w0)
     if [[ -f "${COSIGN_PRIVATE_KEY}" ]]; then
         cp "${COSIGN_PRIVATE_KEY}" "${signing_dir}/cosign.key"
-    else
+    elif [[ "${COSIGN_PRIVATE_KEY}" == *"-----BEGIN"* ]]; then
         printf '%s\n' "${COSIGN_PRIVATE_KEY}" > "${signing_dir}/cosign.key"
+    elif ! printf '%s' "${COSIGN_PRIVATE_KEY}" | tr -d '[:space:]' | base64 -d > "${signing_dir}/cosign.key" 2>/dev/null \
+        || ! grep -q -- "-----BEGIN" "${signing_dir}/cosign.key"; then
+        echo "ERROR: COSIGN_PRIVATE_KEY is neither a PEM key, a path to one, nor a base64-encoded PEM key"
+        exit 1
     fi
-    set +x
     COSIGN_PASSWORD="${COSIGN_PASSWORD:-}" cosign sign-blob --yes \
         --new-bundle-format=false --use-signing-config=false --tlog-upload=false \
         --key "${signing_dir}/cosign.key" \
