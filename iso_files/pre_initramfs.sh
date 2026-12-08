@@ -156,12 +156,18 @@ enabled=0
 gpgcheck=1
 gpgkey=https://repo.blossomos.org/BLOSSOMOS-GPG-KEY.pub
 EOF
-    # Only present on this minimal base, not on the full image this package
-    # normally installs onto; it owns /etc/issue.d, which blossomos-branding
-    # obsoleting fedora-release-common would otherwise leave dangling.
+    # Only present on this minimal base, not on the full image; it would
+    # prepend its own generated text to blossomos-branding's /etc/issue.
     dnf remove -y console-login-helper-messages-issuegen || true
     dnf install -y --setopt=install_weak_deps=False --enablerepo=blossomos-main \
-        blossom-plymouth-theme blossomos-branding
+        blossom-plymouth-theme
+    # From Fedora 45 on blossomos-branding no longer obsoletes
+    # fedora-release-common but shares its files (/etc/os-release, ...), so
+    # like the image, lay it over them with rpm --replacefiles (dnf has none).
+    branding_dir="$(mktemp -d)"
+    dnf download --destdir="${branding_dir}" --enablerepo=blossomos-main blossomos-branding
+    rpm -Uvh --replacefiles "${branding_dir}"/blossomos-branding-*.rpm
+    rm -rf "${branding_dir}"
     plymouth-set-default-theme blossom
     # blossomos-branding installs /etc/os-release as a real file rather than
     # the usual symlink to /usr/lib/os-release, so anything reading the
