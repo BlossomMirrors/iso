@@ -497,8 +497,17 @@ upload-r2 flavor="main":
         echo "ERROR: COSIGN_PRIVATE_KEY is neither a PEM key, a path to one, nor a base64-encoded PEM key"
         exit 1
     fi
-    COSIGN_PASSWORD="${COSIGN_PASSWORD:-}" cosign sign-blob --yes \
-        --new-bundle-format=false --use-signing-config=false --tlog-upload=false \
+    # Newer cosign (2.6+/3.x) defaults to the bundle format and the signing
+    # config, so turn those off for a plain detached signature; older releases
+    # don't know the flags and already behave that way
+    sign_args=(--yes --tlog-upload=false)
+    sign_help=$(cosign sign-blob --help 2>&1 || true)
+    for flag in new-bundle-format use-signing-config; do
+        if grep -q -- "--${flag}" <<< "${sign_help}"; then
+            sign_args+=("--${flag}=false")
+        fi
+    done
+    COSIGN_PASSWORD="${COSIGN_PASSWORD:-}" cosign sign-blob "${sign_args[@]}" \
         --key "${signing_dir}/cosign.key" \
         --output-signature "${isodata_file}.sig" \
         "${isodata_file}"
