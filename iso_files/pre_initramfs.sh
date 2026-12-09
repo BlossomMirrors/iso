@@ -166,6 +166,12 @@ EOF
     # like the image, lay it over them with rpm --replacefiles (dnf has none).
     branding_dir="$(mktemp -d)"
     dnf download --destdir="${branding_dir}" --enablerepo=blossomos-main blossomos-branding
+    # The minimal base ships generic-logos, which conflicts with the
+    # fedora-logos that blossomos-branding provides; plain rpm won't
+    # obsolete it, so drop it first (blossomos-branding provides system-logos).
+    if rpm -q generic-logos >/dev/null 2>&1; then
+        rpm -e --nodeps generic-logos
+    fi
     rpm -Uvh --replacefiles "${branding_dir}"/blossomos-branding-*.rpm
     rm -rf "${branding_dir}"
     plymouth-set-default-theme blossom
