@@ -31,6 +31,17 @@ if [[ -f /app/.blossomos-netinstall ]]; then
     NETINSTALL="$(cat /app/.blossomos-netinstall)"
 fi
 
+# Anaconda mounts the target under /mnt/sysimage and /mnt/sysroot, but on
+# this bootc based live root /mnt is a symlink to var/mnt. systemd-tmpfiles
+# --root=/mnt/sysroot then resolves the root to /var/mnt/sysroot and refuses
+# to relabel its own /mnt/sysroot paths ("is not under root"), so the payload
+# step fails with exit code 73. A real /mnt keeps the paths resolved.
+if [[ -L /mnt ]]; then
+    rm /mnt
+    mkdir -m 0755 /mnt
+    chcon --reference=/var/mnt /mnt 2>/dev/null || true
+fi
+
 # Image signature verification (see iso_files/blossomos-verify-image), staged
 # by the Justfile. The key and verifier come with the ISO rather than the
 # image being installed, so a tampered image can't vouch for itself.
